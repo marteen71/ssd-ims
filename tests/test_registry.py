@@ -483,6 +483,94 @@ class TestBlendedPrice:
         assert periods == []
 
 
+def _single_rate_reading(
+    when: datetime, total: float, tariff1: bool = True
+) -> RegistryReading:
+    """A reading of a single-rate (1T) meter: no NT register."""
+    return RegistryReading(
+        serial_number="M1",
+        reading_time=when,
+        consumption_total=total,
+        consumption_tariff1=total if tariff1 else None,
+        consumption_tariff2=None,
+    )
+
+
+SINGLE_RATE_READINGS = [
+    _single_rate_reading(SEP, 1000),
+    _single_rate_reading(OCT, 1300),
+    _single_rate_reading(NOV, 1700),
+]
+
+
+class TestSingleRateMeter:
+    """A 1T meter (D1/D2) has no NT register: everything it measures is VT."""
+
+    def test_reading_without_nt_register_counts_as_vt(self):
+        periods = SsdImsDataCoordinator._register_periods(SINGLE_RATE_READINGS)
+        assert periods == [
+            RegisterPeriod(SEP, OCT, 1.0, 300, 300),
+            RegisterPeriod(OCT, NOV, 1.0, 400, 400),
+        ]
+
+    def test_total_register_alone_counts_as_vt(self):
+        only_total = [
+            _single_rate_reading(SEP, 1000, tariff1=False),
+            _single_rate_reading(OCT, 1300, tariff1=False),
+        ]
+        periods = SsdImsDataCoordinator._register_periods(only_total)
+        assert periods == [RegisterPeriod(SEP, OCT, 1.0, 300, 300)]
+
+    def test_reading_without_any_register_is_skipped(self):
+        empty = RegistryReading(serial_number="M1", reading_time=OCT)
+        periods = SsdImsDataCoordinator._register_periods(
+            [_single_rate_reading(SEP, 1000), empty, _single_rate_reading(NOV, 1700)]
+        )
+        assert periods == [RegisterPeriod(SEP, NOV, 1.0, 700, 700)]
+
+    async def test_hourly_costs_are_imported(self):
+        """Regression: a single-rate meter got no actual_consumption_cost."""
+        from homeassistant.core import CoreState
+
+        coordinator = _with_states(
+            _make_coordinator(
+                MagicMock(), {CONF_PRICE_VT_ENTITY: "sensor.price"}, data={}
+            ),
+            {"sensor.price": "0.2"},
+        )
+        coordinator.hass.state = CoreState.running
+        coordinator._registry_readings = {POD_ID: SINGLE_RATE_READINGS}
+        coordinator._pod_price_histories = AsyncMock(
+            return_value=(PriceHistory(0.2), None)
+        )
+        coordinator._import_hourly_costs = AsyncMock()
+        recorder = MagicMock()
+        recorder.async_block_till_done = AsyncMock()
+        with patch(
+            "custom_components.ssd_ims.coordinator.get_instance",
+            return_value=recorder,
+        ):
+            await coordinator._update_hourly_costs([POD_ID])
+
+        coordinator._import_hourly_costs.assert_awaited_once()
+        args = coordinator._import_hourly_costs.await_args.args
+        assert args[3] == SsdImsDataCoordinator._register_periods(SINGLE_RATE_READINGS)
+        assert args[-2:] == (PriceHistory(0.2), PriceHistory(0.2))
+
+    def test_each_hour_is_priced_with_its_own_price(self):
+        """With VT share 1, an hour's price is the VT price valid then."""
+        periods = SsdImsDataCoordinator._register_periods(SINGLE_RATE_READINGS)
+        night = datetime(2026, 9, 15, 1, tzinfo=UTC)
+        morning = datetime(2026, 9, 15, 5, tzinfo=UTC)
+        prices = PriceHistory(0.22, [(night, 0.12), (morning, 0.22)])
+        assert [
+            SsdImsDataCoordinator._blended_price(
+                periods, hour, prices.at(hour), prices.at(hour)
+            )
+            for hour in (night, morning)
+        ] == [0.12, 0.22]
+
+
 class TestHourlyCostStartupGuard:
     async def test_first_refresh_never_waits_for_the_recorder(self):
         """Waiting for the recorder during the setup refresh deadlocks Home

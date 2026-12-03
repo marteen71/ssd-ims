@@ -848,6 +848,21 @@ class SsdImsDataCoordinator(DataUpdateCoordinator):
         return prices["vt"], prices["nt"]
 
     @staticmethod
+    def _register_values(reading: RegistryReading) -> tuple[float, float] | None:
+        """Return a reading's (VT, NT) consumption counters, None if unusable.
+
+        A single-rate meter (D1/D2, profile 1T) has no NT register: the portal
+        leaves tariff 2 empty, so all of its consumption counts as VT. Without
+        either tariff register, the total register is used as VT.
+        """
+        vt, nt = reading.consumption_tariff1, reading.consumption_tariff2
+        if vt is None:
+            if nt is None and reading.consumption_total is not None:
+                return reading.consumption_total, 0.0
+            return None
+        return vt, 0.0 if nt is None else nt
+
+    @staticmethod
     def _register_periods(
         readings: list[RegistryReading],
     ) -> list[RegisterPeriod]:
@@ -859,13 +874,13 @@ class SsdImsDataCoordinator(DataUpdateCoordinator):
         """
         periods: list[RegisterPeriod] = []
         ordered = [
-            r
+            (r, values)
             for r in sorted(readings, key=lambda r: r.reading_time)
-            if r.consumption_tariff1 is not None and r.consumption_tariff2 is not None
+            if (values := SsdImsDataCoordinator._register_values(r)) is not None
         ]
-        for prev, cur in pairwise(ordered):
-            d_vt = cur.consumption_tariff1 - prev.consumption_tariff1
-            d_nt = cur.consumption_tariff2 - prev.consumption_tariff2
+        for (prev, (prev_vt, prev_nt)), (cur, (cur_vt, cur_nt)) in pairwise(ordered):
+            d_vt = cur_vt - prev_vt
+            d_nt = cur_nt - prev_nt
             if cur.serial_number != prev.serial_number or d_vt < 0 or d_nt < 0:
                 continue
             total = d_vt + d_nt

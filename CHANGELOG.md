@@ -1,5 +1,11 @@
 # Changelog
 
+## Version 2.7.1
+
+- **Bug fix**: A single-rate meter (D1/D2, profile 1T) got no hourly cost statistic `actual_consumption_cost`, so the Energy dashboard showed no costs. Its register readings have no NT register (tariff 2 is empty), and every such reading was dropped, which left no register period to price the hours with. A missing NT register now counts as zero, so all of the meter's consumption is VT (a reading with only the total register uses the total). Each hour is priced with the VT price valid in that hour, so a price entity with an hourly price history (e.g. a supplier's time-of-use price) prices every hour on its own.
+
+**Upgrading**: the hourly costs of an affected meter are computed for its whole imported history on the first update after the upgrade.
+
 ## Version 2.7.0
 
 - **New feature**: High tariff (VT) hours (#54). The options have a second page, *High tariff hours*, with an optional field per POD for its VT hours as whole-hour ranges in Slovak time, e.g. `00:00-02:00, 10:00-11:00, 15:00-16:00` (SSD's standard hours for D5 on an IMS meter, which the portal doesn't show). The hourly cost statistic `actual_consumption_cost` then prices each hour with the VT or NT price instead of its register period's VT/NT mix. Each register period is checked first: the hourly consumption must add up to the register total and its VT hours to the register VT delta (within 0.01 kWh). A period where the VT part doesn't match is priced with its mix as before, and a warning is logged once; a period without complete hourly data is priced with its mix silently. Hours after the last reading follow the latest checked period and are checked again with the closing reading. Diagnostics show how many periods were confirmed.
