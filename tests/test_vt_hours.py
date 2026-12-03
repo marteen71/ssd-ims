@@ -272,6 +272,7 @@ async def test_options_store_vt_hours_per_pod(hass: HomeAssistant):
     assert entry.options[CONF_VT_HOURS] == {POD_ID: SSD_D5_VT_HOURS}
     pushed = coordinator.update_config.call_args.args[0]
     assert pushed[CONF_VT_HOURS] == {POD_ID: SSD_D5_VT_HOURS}
+    await hass.async_block_till_done(wait_background_tasks=True)
     coordinator.async_request_refresh.assert_awaited_once()
 
 

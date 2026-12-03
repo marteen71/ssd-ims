@@ -555,8 +555,15 @@ class SsdImsOptionsFlow(config_entries.OptionsFlow):
         coordinator = self.config_entry.runtime_data
         await coordinator.update_config({**self.config_entry.data, **data})
         # Apply new prices/settings now rather than at the next scheduled
-        # poll, which can be up to a day away.
-        await coordinator.async_request_refresh()
+        # poll, which can be up to a day away. Not awaited: while the history
+        # backfill runs, the refresh waits for it (it holds the statistics
+        # lock, for many minutes on a first import), and the options dialog
+        # would hang until then.
+        self.config_entry.async_create_background_task(
+            self.hass,
+            coordinator.async_request_refresh(),
+            f"{DOMAIN}_options_refresh",
+        )
         return self.async_create_entry(title="", data=data)
 
 

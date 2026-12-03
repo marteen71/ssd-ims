@@ -2,6 +2,7 @@
 harness (pytest-homeassistant) so the flow runs through
 real hass.config_entries machinery instead of being hand-mocked."""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -375,7 +376,44 @@ async def test_options_flow_saves_tariff_prices(hass: HomeAssistant):
     assert pushed["price_vt"] == 0.2502
     assert pushed["price_nt"] == 0.1376
     # Costs are computed right away, not at the next scheduled poll.
+    await hass.async_block_till_done(wait_background_tasks=True)
     coordinator.async_request_refresh.assert_awaited_once()
+
+
+async def test_options_flow_does_not_wait_for_the_refresh(hass: HomeAssistant):
+    """Saving returns while the refresh is still blocked: during the history
+    backfill it waits for the statistics lock, for many minutes."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id="test_user",
+        data={
+            "username": "test_user",
+            "password": "test_pass",
+            CONF_POINT_OF_DELIVERY: [POD_ID],
+            CONF_POD_NAME_MAPPING: {},
+        },
+    )
+    entry.add_to_hass(hass)
+
+    backfill_done = asyncio.Event()
+    coordinator = MagicMock()
+    coordinator.update_config = AsyncMock()
+    coordinator.async_request_refresh = AsyncMock(side_effect=backfill_done.wait)
+    entry.runtime_data = coordinator
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"scan_interval": "360", "price_vt": 0.2}
+    )
+    result = await asyncio.wait_for(
+        hass.config_entries.options.async_configure(result["flow_id"], {}), 1
+    )
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options["price_vt"] == 0.2
+    coordinator.async_request_refresh.assert_awaited_once()
+    backfill_done.set()
+    await hass.async_block_till_done(wait_background_tasks=True)
 
 
 async def test_options_flow_saves_price_entities(hass: HomeAssistant):
