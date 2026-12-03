@@ -124,6 +124,8 @@ Entity registrov majú atribúty `reading_time` (čas odpočtu) a `meter_serial_
 
 Štatistiky VT/NT sú rozdiely medzi mesačnými odpočtami registrov a zapisujú sa do poslednej hodiny mesiaca, takže v dennom pohľade sa zobrazia ako jeden blok na konci mesiaca. Načíta sa celá história registrov, ktorú portál má; cez výmenu elektromera sa rozdiel nepočíta. Ak chcete v paneli Energie rozdelenie VT/NT namiesto hodinovej spotreby, použite ich **namiesto** `actual_consumption`, nie spolu s ňou — tá istá energia by sa započítala dvakrát.
 
+Náklady `_cost_vt` / `_cost_nt` sa pri pevnej cene vypočítajú touto cenou. Pri cene z entity, ktorá sa mení aj počas mesiaca (napr. ceny dodávateľa podľa časových pásiem), sa každé obdobie medzi odpočtami ocení priemernou cenou váženou hodinovou spotrebou v tomto období — so zadanými a potvrdenými časmi VT len cez hodiny VT, resp. NT. Bez hodinových údajov (napr. pred začiatkom importu histórie) sa použije cena na konci obdobia.
+
 </details>
 
 ## Riešenie problémov

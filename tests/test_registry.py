@@ -15,6 +15,7 @@ from custom_components.ssd_ims.const import (
     CONF_PRICE_NT_ENTITY,
     CONF_PRICE_VT,
     CONF_PRICE_VT_ENTITY,
+    CONF_VT_HOURS,
     REGISTRY_HISTORY_START,
 )
 from custom_components.ssd_ims.coordinator import RegisterPeriod, SsdImsDataCoordinator
@@ -250,12 +251,23 @@ NOV = datetime(2026, 10, 31, 23, tzinfo=UTC)  # 1 Nov 00:00 local
 READINGS = [_reading(SEP, 10, 100), _reading(OCT, 20, 210), _reading(NOV, 25, 300)]
 
 
-async def _run_registry_update(coordinator, last_stats=None, today=date(2026, 11, 8)):
-    """Run _update_registry with recorder access mocked; return (data, add mock)."""
+async def _run_registry_update(
+    coordinator, last_stats=None, today=date(2026, 11, 8), energy_rows=None
+):
+    """Run _update_registry with recorder access mocked; return (data, add mock).
+
+    energy_rows are the hourly consumption statistics rows (start, sum) the
+    recorder returns (none by default), or an exception it raises.
+    """
     last_stats = last_stats or {}
 
     def fake_last_stats(hass, n, statistic_id, convert, types):
         return last_stats.get(statistic_id, {})
+
+    def fake_stats(hass, start, end, ids, period, units, types):
+        if isinstance(energy_rows, Exception):
+            raise energy_rows
+        return {statistic_id: energy_rows or [] for statistic_id in ids}
 
     all_pod_data: dict = {POD_ID: {}}
     with (
@@ -265,6 +277,10 @@ async def _run_registry_update(coordinator, last_stats=None, today=date(2026, 11
         patch(
             "custom_components.ssd_ims.coordinator.get_last_statistics",
             side_effect=fake_last_stats,
+        ),
+        patch(
+            "custom_components.ssd_ims.coordinator.statistics_during_period",
+            side_effect=fake_stats,
         ),
         patch(
             "custom_components.ssd_ims.coordinator.async_add_external_statistics"
@@ -841,6 +857,20 @@ class TestPriceHistory:
         history = PriceHistory(0.2, [(H0, 0.1)])
         assert history.at(H0 - timedelta(days=60)) == 0.1
 
+    def test_only_a_price_with_history_can_change(self):
+        assert not PriceHistory(0.2).has_history
+        assert PriceHistory(0.2, [(H0, 0.1)]).has_history
+
+    def test_mean_is_weighted_by_the_energy_of_each_hour(self):
+        history = PriceHistory(0.5, [(H0, 0.1), (H0 + timedelta(hours=1), 0.5)])
+        hours = [(H0, 1.0), (H0 + timedelta(hours=1), 3.0)]
+        assert history.weighted_mean(hours) == pytest.approx(0.4)
+
+    def test_mean_of_hours_without_energy_is_unknown(self):
+        history = PriceHistory(0.5, [(H0, 0.1)])
+        assert history.weighted_mean([]) is None
+        assert history.weighted_mean([(H0, 0.0)]) is None
+
 
 class TestPriceEntityHistory:
     """Entity prices are read hour by hour from long-term statistics."""
@@ -982,3 +1012,116 @@ class TestHourlyCostsWithPriceHistory:
         cost_vt = _imported(mock_add_stats)[f"ssd_ims:{POD_ID.lower()}_cost_vt"]
         # September bucket (10 kWh) at 0.25, October bucket (5 kWh) at 0.5
         assert [s["sum"] for s in cost_vt] == [2.5, 5.0]
+
+
+def _energy_rows(start: datetime, kwh: list[float]) -> list[dict]:
+    """Hourly consumption statistics rows (cumulative sums) from start on."""
+    rows, total = [], 0.0
+    for i, value in enumerate(kwh):
+        total += value
+        rows.append({"start": start + timedelta(hours=i), "sum": total})
+    return rows
+
+
+class TestRegisterCostsWithHourlyPrices:
+    """A price that changes from hour to hour (e.g. a supplier's time-of-use
+    price) prices each register period with the mean over its hours, weighted
+    by their consumption, instead of the price of its closing hour."""
+
+    def test_spans_carry_the_readings_each_delta_runs_between(self):
+        spans = SsdImsDataCoordinator._registry_spans(READINGS, "consumption_tariff1")
+        assert spans == [
+            (OCT - timedelta(hours=1), 10, SEP, OCT),
+            (NOV - timedelta(hours=1), 5, OCT, NOV),
+        ]
+
+    async def test_period_is_priced_with_its_consumption_weighted_mean(self):
+        client = MagicMock()
+        client.get_registry_data = AsyncMock(return_value=READINGS)
+        coordinator = _make_coordinator(
+            client, {CONF_POD_NAME_MAPPING: {POD_ID: "Home"}}
+        )
+        second = SEP + timedelta(hours=1)
+        coordinator._pod_price_histories = AsyncMock(
+            return_value=(
+                PriceHistory(0.5, [(SEP, 0.1), (second, 0.5)]),
+                PriceHistory(0.05),
+            )
+        )
+
+        # September: 1 kWh at 0.1, then 3 kWh at 0.5; no hours in October.
+        _, mock_add_stats = await _run_registry_update(
+            coordinator, energy_rows=_energy_rows(SEP, [1.0, 3.0])
+        )
+
+        imported = _imported(mock_add_stats)
+        cost_vt = [s["sum"] for s in imported["ssd_ims:home_cost_vt"]]
+        # Sep: 10 kWh x 0.4 (mean weighted 1:3); Oct: 5 kWh x 0.5 (no hourly
+        # data, so the price at its closing hour)
+        assert cost_vt == pytest.approx([4.0, 6.5])
+        cost_nt = [s["sum"] for s in imported["ssd_ims:home_cost_nt"]]
+        assert cost_nt == pytest.approx([110 * 0.05, 200 * 0.05])
+
+    async def test_fixed_prices_never_read_the_hourly_consumption(self):
+        client = MagicMock()
+        client.get_registry_data = AsyncMock(return_value=READINGS)
+        coordinator = _make_coordinator(
+            client, {CONF_PRICE_VT: 0.25, CONF_PRICE_NT: 0.1}
+        )
+        coordinator._hourly_consumption = AsyncMock()
+
+        _, mock_add_stats = await _run_registry_update(coordinator)
+
+        coordinator._hourly_consumption.assert_not_awaited()
+        cost_vt = _imported(mock_add_stats)[f"ssd_ims:{POD_ID.lower()}_cost_vt"]
+        assert [s["sum"] for s in cost_vt] == [2.5, 3.75]
+
+    async def test_confirmed_vt_hours_price_each_register_with_its_own_hours(self):
+        """VT register: the VT hours only; NT register: the other hours."""
+        t0 = datetime(2026, 9, 14, 22, tzinfo=UTC)  # 15 Sep 00:00 Slovak time
+        readings = [_reading(t0, 0, 0), _reading(t0 + timedelta(hours=4), 2, 2)]
+        client = MagicMock()
+        client.get_registry_data = AsyncMock(return_value=readings)
+        coordinator = _make_coordinator(
+            client,
+            {
+                CONF_POD_NAME_MAPPING: {POD_ID: "Home"},
+                CONF_VT_HOURS: {POD_ID: "00:00-02:00"},
+            },
+        )
+        hour = [t0 + timedelta(hours=i) for i in range(4)]
+        coordinator._pod_price_histories = AsyncMock(
+            return_value=(
+                PriceHistory(0.9, [(hour[0], 0.1), (hour[1], 0.3), (hour[2], 0.9)]),
+                PriceHistory(0.15, [(hour[0], 0.05), (hour[2], 0.15)]),
+            )
+        )
+
+        # 1 kWh every hour: 2 kWh in the VT hours (00-02), as the VT register
+        _, mock_add_stats = await _run_registry_update(
+            coordinator, energy_rows=_energy_rows(t0, [1.0] * 4)
+        )
+
+        imported = _imported(mock_add_stats)
+        # VT: 2 kWh x (0.1 + 0.3) / 2; NT: 2 kWh x 0.15
+        assert [s["sum"] for s in imported["ssd_ims:home_cost_vt"]] == pytest.approx(
+            [0.4]
+        )
+        assert [s["sum"] for s in imported["ssd_ims:home_cost_nt"]] == pytest.approx(
+            [0.3]
+        )
+
+    async def test_unreadable_consumption_falls_back_to_the_closing_price(self):
+        client = MagicMock()
+        client.get_registry_data = AsyncMock(return_value=READINGS)
+        coordinator = _make_coordinator(client, {})
+        coordinator._pod_price_histories = AsyncMock(
+            return_value=(PriceHistory(0.5, [(SEP, 0.25)]), PriceHistory(0.1))
+        )
+
+        _, mock_add_stats = await _run_registry_update(
+            coordinator, energy_rows=RuntimeError("recorder unavailable")
+        )
+
+        cost_vt = _imported(mock_add_stats)[f"ssd_ims:{POD_ID.lower()}_cost_vt"]
+        assert [s["sum"] for s in cost_vt] == [2.5, 3.75]

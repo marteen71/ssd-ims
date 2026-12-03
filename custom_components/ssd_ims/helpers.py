@@ -46,6 +46,22 @@ class PriceHistory:
         index = bisect_right(self._starts, when) - 1
         return self._values[max(index, 0)]
 
+    @property
+    def has_history(self) -> bool:
+        """Whether the price can differ between hours (it has a history)."""
+        return bool(self._values)
+
+    def weighted_mean(self, hours: list[tuple[datetime, float]]) -> float | None:
+        """Mean price of the given (hour start, kWh) hours, weighted by energy.
+
+        This is what the energy of those hours cost per kWh when each hour is
+        priced on its own. None when they hold no energy.
+        """
+        energy = sum(kwh for _, kwh in hours)
+        if energy <= 0:
+            return None
+        return sum(kwh * self.at(start) for start, kwh in hours) / energy
+
     def __eq__(self, other: object) -> bool:
         """Compare by content (for tests and change detection)."""
         if not isinstance(other, PriceHistory):

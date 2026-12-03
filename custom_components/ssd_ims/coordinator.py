@@ -532,14 +532,29 @@ class SsdImsDataCoordinator(DataUpdateCoordinator):
         between two unrelated counters is meaningless. Deltas falling into
         the same hour are merged.
         """
-        merged: dict[datetime, float] = {}
-        previous: tuple[str, float] | None = None
+        return [
+            (bucket, delta)
+            for bucket, delta, _, _ in cls._registry_spans(readings, attr)
+        ]
+
+    @classmethod
+    def _registry_spans(
+        cls, readings: list[RegistryReading], attr: str
+    ) -> list[tuple[datetime, float, datetime, datetime]]:
+        """Like _registry_deltas, with the readings each delta runs between.
+
+        Returns (hour, delta, from, to) tuples: the delta was measured from
+        reading time `from` to reading time `to` (the widest span when deltas
+        in the same hour were merged).
+        """
+        merged: dict[datetime, tuple[float, datetime, datetime]] = {}
+        previous: tuple[str, float, datetime] | None = None
         for reading in sorted(readings, key=lambda r: r.reading_time):
             value = getattr(reading, attr)
             if value is None:
                 continue
             if previous is not None:
-                prev_serial, prev_value = previous
+                prev_serial, prev_value, prev_time = previous
                 if reading.serial_number != prev_serial or value < prev_value:
                     # No serial numbers in the log: they identify the meter.
                     _LOGGER.info(
@@ -552,9 +567,19 @@ class SsdImsDataCoordinator(DataUpdateCoordinator):
                     )
                 else:
                     bucket = cls._registry_bucket(reading.reading_time)
-                    merged[bucket] = merged.get(bucket, 0.0) + (value - prev_value)
-            previous = (reading.serial_number, value)
-        return sorted(merged.items())
+                    delta, start, end = merged.get(
+                        bucket, (0.0, prev_time, reading.reading_time)
+                    )
+                    merged[bucket] = (
+                        delta + (value - prev_value),
+                        min(start, prev_time),
+                        max(end, reading.reading_time),
+                    )
+            previous = (reading.serial_number, value, reading.reading_time)
+        return [
+            (bucket, delta, start, end)
+            for bucket, (delta, start, end) in sorted(merged.items())
+        ]
 
     async def _import_register_series(
         self,
@@ -664,13 +689,26 @@ class SsdImsDataCoordinator(DataUpdateCoordinator):
         # registry request was in flight, and imported buckets are never
         # repriced later.
         price_vt, price_nt = await self._pod_price_histories(pod_id)
-        for attr, energy_key, cost_key, label, price in (
+        # A price with a history can change from hour to hour (e.g. a
+        # supplier's time-of-use price): its register period is then priced
+        # with the mean over the period's hours, weighted by their
+        # consumption, as the hourly costs do.
+        hours: list[tuple[datetime, float]] = []
+        if any(p is not None and p.has_history for p in (price_vt, price_nt)):
+            hours = await self._hourly_consumption(pod_name)
+        # Single-rate tariffs (no NT price) ignore VT hours, as the hourly
+        # costs do.
+        vt_hours = self._pod_vt_hours(pod_id) if price_nt is not None else frozenset()
+        confirmed = self._confirmed_vt_periods(readings, hours, vt_hours)
+
+        for attr, energy_key, cost_key, label, price, is_vt in (
             (
                 "consumption_tariff1",
                 REGISTER_STAT_CONSUMPTION_VT,
                 REGISTER_STAT_COST_VT,
                 "VT",
                 price_vt,
+                True,
             ),
             (
                 "consumption_tariff2",
@@ -678,27 +716,102 @@ class SsdImsDataCoordinator(DataUpdateCoordinator):
                 REGISTER_STAT_COST_NT,
                 "NT",
                 price_nt,
+                False,
             ),
         ):
-            deltas = self._registry_deltas(readings, attr)
+            spans = self._registry_spans(readings, attr)
             await self._import_register_series(
                 self._build_statistic_id(pod_name, energy_key),
                 f"{pod_name} Consumption {label}",
                 "kWh",
                 "energy",
-                deltas,
+                [(bucket, delta) for bucket, delta, _, _ in spans],
             )
-            if price is not None:
-                # Buckets skipped while the price was unknown are imported on
-                # a later run: only buckets newer than the cost series' own
-                # last statistic are appended.
-                await self._import_register_series(
-                    self._build_statistic_id(pod_name, cost_key),
-                    f"{pod_name} Cost {label}",
-                    CURRENCY,
-                    None,
-                    [(b, d * price.at(b)) for b, d in deltas],
+            if price is None:
+                continue
+            costs = []
+            for bucket, delta, start, end in spans:
+                span_hours = [
+                    (hour, kwh)
+                    for hour, kwh in hours
+                    if start < hour + timedelta(hours=1) <= end
+                ]
+                if (start.astimezone(UTC), end.astimezone(UTC)) in confirmed:
+                    # The VT hours are confirmed for this period: the VT
+                    # register holds exactly the VT hours, the NT the rest.
+                    span_hours = [
+                        (hour, kwh)
+                        for hour, kwh in span_hours
+                        if (hour.astimezone(TARIFF_TZ).hour in vt_hours) == is_vt
+                    ]
+                mean = price.weighted_mean(span_hours)
+                costs.append(
+                    (bucket, delta * (price.at(bucket) if mean is None else mean))
                 )
+            # Buckets skipped while the price was unknown are imported on a
+            # later run: only buckets newer than the cost series' own last
+            # statistic are appended.
+            await self._import_register_series(
+                self._build_statistic_id(pod_name, cost_key),
+                f"{pod_name} Cost {label}",
+                CURRENCY,
+                None,
+                costs,
+            )
+
+    async def _hourly_consumption(self, pod_name: str) -> list[tuple[datetime, float]]:
+        """Return the imported hourly consumption as (hour start, kWh) pairs.
+
+        Empty when it can't be read: register costs then fall back to the
+        price at the closing hour of each period.
+        """
+        energy_id = self._build_statistic_id(pod_name, SENSOR_TYPE_ACTUAL_CONSUMPTION)
+
+        def _rows() -> list[dict[str, Any]]:
+            return statistics_during_period(
+                self.hass,
+                REGISTRY_HISTORY_START,
+                None,
+                {energy_id},
+                "hour",
+                None,
+                {"sum"},
+            ).get(energy_id, [])
+
+        try:
+            rows = await get_instance(self.hass).async_add_executor_job(_rows)
+            hours = []
+            previous = 0.0
+            for row in rows:
+                total = row["sum"] or 0.0
+                hours.append((self._as_datetime(row["start"]), total - previous))
+                previous = total
+        except Exception as e:
+            _LOGGER.warning(
+                "Hourly consumption unavailable, register costs use the price "
+                "at the end of each period: %s",
+                e,
+            )
+            return []
+        return hours
+
+    @staticmethod
+    def _confirmed_vt_periods(
+        readings: list[RegistryReading],
+        hours: list[tuple[datetime, float]],
+        vt_hours: frozenset[int],
+    ) -> set[tuple[datetime, datetime]]:
+        """(start, end) in UTC of the register periods whose VT hours are
+        confirmed by the hourly consumption (see _vt_hours_verdicts)."""
+        if not vt_hours or not hours:
+            return set()
+        periods = SsdImsDataCoordinator._register_periods(readings)
+        verdicts = SsdImsDataCoordinator._vt_hours_verdicts(periods, hours, vt_hours)
+        return {
+            (period.start, period.end)
+            for period, verdict in zip(periods, verdicts, strict=True)
+            if verdict
+        }
 
     async def _async_reprice(self) -> None:
         """Recompute costs from cached readings after a price entity change."""
