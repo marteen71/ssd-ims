@@ -1,5 +1,12 @@
 # Changelog
 
+## Version 2.7.2
+
+- **Bug fix**: Saving the options hung while the history import was running, for many minutes on a first import: the dialog waited for a refresh that waits for the import to finish. The options are now saved at once and the costs are recomputed in the background.
+- **Bug fix**: The monthly register costs `cost_vt` / `cost_nt` priced a whole register period with the price of its last hour. With a price entity whose price changes within the month (e.g. a supplier's time-of-use price), a month was costed at e.g. the night price. Each period is now priced with the mean price of its hours, weighted by their consumption, as the hourly costs are; with confirmed VT hours, the VT register over the VT hours and the NT register over the others. Without hourly data for a period (before the history import started), its closing price is used as before. Fixed prices give the same costs as before.
+
+**Upgrading**: register costs already imported keep their values, as before. To recompute them with this version, delete `ssd_ims:<name>_cost_vt` and `_cost_nt` in **Developer tools → Statistics**; they are imported again on the next update of the register readings (once a day, or right away when a price entity changes).
+
 ## Version 2.7.1
 
 - **Bug fix**: A single-rate meter (D1/D2, profile 1T) got no hourly cost statistic `actual_consumption_cost`, so the Energy dashboard showed no costs. Its register readings have no NT register (tariff 2 is empty), and every such reading was dropped, which left no register period to price the hours with. A missing NT register now counts as zero, so all of the meter's consumption is VT (a reading with only the total register uses the total). Each hour is priced with the VT price valid in that hour, so a price entity with an hourly price history (e.g. a supplier's time-of-use price) prices every hour on its own.
